@@ -9,7 +9,8 @@ plot_progress.py - график обучения агента по training_log.
   5. ГДЕ заканчиваются заезды (ось X - метры трассы): сколько заездов закончилось на каждом участке, по причинам.
      Считается по последним --last заездам. Высокие столбики - места, которые агент не может пройти.
   6. Эпсилон (доля случайных действий) по заездам: видно, когда исследование почти выключилось.
-Красные пунктиры - смена этапа обучения.
+Красные пунктиры - смена этапа обучения. Красные ромбики на панели 1 и чёрная линия на панели 3 -
+жадные заезды (ε=0, каждый --greedy-every-й заезд): честная оценка агента без случайности исследования.
 
 Кроме картинки в консоль печатается список самых "смертельных" участков.
 
@@ -48,7 +49,7 @@ def read_log(path):
                     stage=int(r["stage"]), reward=float(r["reward"]), progress=float(r["progress_m"]),
                     reason=r["reason"], finish_ms=float(r["finish_ms"]) if r["finish_ms"] else np.nan,
                     eps=float(r["eps"]) if r.get("eps") not in (None, "") else np.nan,
-                    t=int(r["unix_time"])))
+                    t=int(r["unix_time"]), greedy=int(r.get("greedy") or 0)))
             except (ValueError, KeyError, TypeError):
                 continue
     return rows
@@ -74,6 +75,16 @@ def hotspots(rows, last, top=6):
     return ranked, len(sel), len(rows[-last:])
 
 
+def print_greedy(rows):
+    g = [r for r in rows if r.get("greedy")]
+    if not g:
+        return
+    fin = [r for r in g if r["reason"] == "финиш"]
+    print(f"\nЖадные заезды (ε=0): всего {len(g)}, финишей {len(fin)} ({100 * len(fin) / len(g):.0f}%)")
+    last = g[-10:]
+    print("  последние 10: " + " ".join("ФИНИШ" if r["reason"] == "финиш" else f"{r['progress']:.0f}м" for r in last))
+
+
 def print_hotspots(rows, last):
     ranked, n_fail, n_all = hotspots(rows, last)
     if not ranked:
@@ -94,6 +105,7 @@ def draw(rows, window, ref_time, last, plt):
     finished = ~np.isnan(fin)
     stages = np.array([r["stage"] for r in rows])
     eps = np.array([r["eps"] for r in rows])
+    greedy = np.array([r.get("greedy", 0) for r in rows], bool)
 
     fig = plt.figure(figsize=(16, 13))
     gs = fig.add_gridspec(3, 6)
@@ -108,6 +120,8 @@ def draw(rows, window, ref_time, last, plt):
     # 1. прогресс
     a1.plot(x, prog, ".", color="lightgray", markersize=3, label="заезд")
     a1.plot(x, moving_avg(prog, window), color="tab:blue", linewidth=2, label=f"среднее ({window})")
+    if greedy.any():
+        a1.plot(x[greedy], prog[greedy], "D", color="red", markersize=5, markeredgecolor="black", label="жадный заезд (ε=0)")
     a1.step(x, np.maximum.accumulate(prog), color="black", linewidth=1.2, where="post", label="лучший")
     a1.set_title("Прогресс за заезд, м")
     a1.set_xlabel("заезд")
@@ -137,6 +151,11 @@ def draw(rows, window, ref_time, last, plt):
     b.plot(x, moving_avg(finished.astype(float) * 100, window), color="tab:red", alpha=0.7, label="доля финишей, %")
     b.set_ylim(0, 105)
     b.set_ylabel("% финишей в окне")
+    if greedy.sum() >= 2:                      # доля финишей среди жадных заездов (по последним 5): честная оценка без шума
+        gi = np.where(greedy)[0]
+        gf = finished[gi].astype(float) * 100
+        gm = np.array([gf[max(0, k - 4):k + 1].mean() for k in range(len(gf))])
+        b.plot(x[gi], gm, "D-", color="black", markersize=4, linewidth=1.2, label="жадные: доля финишей (5 посл.), %")
     h1, l1 = a3.get_legend_handles_labels()
     h2, l2 = b.get_legend_handles_labels()
     a3.legend(h1 + h2, l1 + l2, loc="upper right")
@@ -189,7 +208,7 @@ def draw(rows, window, ref_time, last, plt):
             a1.text(i + 0.5, a1.get_ylim()[1], f" этап {stages[i]}", color="tab:red", va="top", fontsize=9)
     for a in (a1, a2, a3, a4, a5, a6):
         a.grid(alpha=0.3)
-    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    fig.tight_layout(rect=(0, 0, 1, 0.97), h_pad=3.0)
     return fig
 
 
@@ -220,6 +239,7 @@ def main():
         fig = draw(rows, args.window, args.ref_time, args.last, plt)
         fig.savefig(args.out, dpi=105)
         print(f"[{time.strftime('%H:%M:%S')}] заездов {len(rows)} -> {args.out}")
+        print_greedy(rows)
         print_hotspots(rows, args.last)
         return fig
 

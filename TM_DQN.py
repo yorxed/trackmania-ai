@@ -87,7 +87,9 @@ BATCH_SIZE = 64
 BUFFER_SIZE = 100_000
 WARMUP = 1000                 # сколько переходов накопить, прежде чем начинать учиться
 TRAIN_EVERY = 4               # учимся раз в столько решений
-TARGET_UPDATE_EVERY = 1000    # целевая сеть обновляется раз в столько решений
+TARGET_UPDATE_EVERY = 1000    # жёсткое обновление целевой сети раз в столько решений (если TARGET_TAU = 0)
+TARGET_TAU = 0.005            # мягкое обновление: после каждого шага обучения целевая сеть сдвигается на эту долю к основной
+                              # (0 - вернуть старое жёсткое копирование раз в TARGET_UPDATE_EVERY решений)
 EPS_START, EPS_END, EPS_DECAY_STEPS = 1.0, 0.05, 200_000
 # Исследование: случайное действие "залипает" на несколько решений подряд. Иначе случайные
 # повороты руля каждые 50 мс гасят друг друга, и агент почти никогда не повернёт по-настоящему.
@@ -128,6 +130,8 @@ STAGE2_STALL_EPISODES = 30                    # этап 3, когда стол�
 # --- Сохранение ---
 STATE_BASE = "dqn_state"       # будут файлы dqn_state.pt (веса) и dqn_state.npz (всё остальное)
 SAVE_EVERY_EPISODES = 5
+GREEDY_EVERY = 50              # каждый N-й заезд едет жадно (ε = 0, без обучения в этом заезде): честная проверка агента
+BEST_SUFFIX = "_best"          # лучшая жадная модель: dqn_state_best.pt и dqn_state_best.npz
 SAVE_BUFFER = True             # буфер на диске занимает порядка 15 МБ
 
 # --- Автоматический git push (включается флагом --git-push) ---
@@ -135,7 +139,7 @@ REPO_DIR = os.path.dirname(os.path.abspath(__file__))   # репозиторий
 CHECKPOINT_DIR = "checkpoints"                          # сюда складываются модель, лучший заезд, лог
 GIT_PUSH_MIN_INTERVAL_S = 600                           # не чаще раза в 10 минут (события между ними объединяются)
 LOG_HEADER = ["episode", "stage", "eps", "reward", "progress_m", "checkpoints", "reason", "decisions",
-              "finish_ms", "loss", "best_time_ms", "unix_time", "hits"]
+              "finish_ms", "loss", "best_time_ms", "unix_time", "hits", "greedy"]
 
 
 # =============================================================================
@@ -322,6 +326,12 @@ class DQNBackend:
     def sync_target(self):
         self.target.load_state_dict(self.q.state_dict())
 
+    def soft_update(self, tau):
+        """target <- (1 - tau) * target + tau * q  (плавное подтягивание целевой сети)."""
+        with torch.no_grad():
+            for tp, qp in zip(self.target.parameters(), self.q.parameters()):
+                tp.mul_(1.0 - tau).add_(qp, alpha=tau)
+
     def save(self, path):
         torch.save({"q": self.q.state_dict(), "target": self.target.state_dict(),
                     "opt": self.opt.state_dict()}, path)
@@ -387,9 +397,12 @@ class ReplayBuffer:
 
 class Trainer:
     def __init__(self, backend, state_base=STATE_BASE, fresh=False, play=False, seed=None, reference=None,
-                 log_path=None, git_push=False, force_reference=False):
+                 log_path=None, git_push=False, force_reference=False, greedy_every=GREEDY_EVERY):
         self.backend, self.state_base, self.play = backend, state_base, play
         self.log_path, self.git_push = log_path, git_push
+        self.greedy_every = greedy_every
+        self.greedy_now = False                 # идёт ли сейчас жадный заезд
+        self.bg_ms, self.bg_prog = -1, 0.0      # лучший жадный заезд: время финиша (мс, -1 - финишей не было) и прогресс
         self._pending_event, self._last_push, self._push_thread = None, 0.0, None
         if seed is not None:
             random.seed(seed)
@@ -409,6 +422,8 @@ class Trainer:
                   f"рекорд {self._fmt(self.best_time_ms)}")
         else:
             print("Начинаю с нуля.")
+        if not play:
+            self._migrate_log()
         self._apply_reference(reference, force_reference)
 
     def _apply_reference(self, ref, force=False):
@@ -433,12 +448,14 @@ class Trainer:
         return "нет" if ms is None else f"{ms / 1000:.2f} с"
 
     def epsilon(self):
-        if self.play:
+        if self.play or self.greedy_now:
             return 0.0
         k = max(0, self.step_count - self.eps_offset)
         return max(EPS_END, EPS_START - (EPS_START - EPS_END) * k / EPS_DECAY_STEPS)
 
     def act(self, obs):
+        if self.greedy_now:                           # жадный заезд: никакой случайности
+            return int(np.argmax(self.backend.q_values(obs)))
         if self._hold_left > 0:                       # продолжаем удерживать случайное действие
             self._hold_left -= 1
             return self._hold_action
@@ -454,12 +471,21 @@ class Trainer:
             return
         self.buffer.add(s, a, r, s2, float(done))
         self.step_count += 1
+        if self.greedy_now:
+            return                                    # жадный заезд: только копим опыт, веса не трогаем
+        learned = False
         if len(self.buffer) >= max(WARMUP, BATCH_SIZE) and self.step_count % TRAIN_EVERY == 0:
             self.last_loss = self.backend.learn(*self.buffer.sample(BATCH_SIZE))
-        if self.step_count % TARGET_UPDATE_EVERY == 0:
+            learned = True
+        if TARGET_TAU > 0 and hasattr(self.backend, "soft_update"):
+            if learned:
+                self.backend.soft_update(TARGET_TAU)
+        elif self.step_count % TARGET_UPDATE_EVERY == 0:
             self.backend.sync_target()
 
     def new_tracker(self):
+        self.greedy_now = (not self.play) and self.greedy_every > 0 and (self.episodes + 1) % self.greedy_every == 0
+        self._hold_left = 0
         return Tracker(self.ghost, self.stage)
 
     def end_episode(self, tr):
@@ -481,6 +507,8 @@ class Trainer:
             elif self.stage == 2:
                 self.eps_since_best += 1
             self.recent_finishes.append(bool(tr.finished))
+            if self.greedy_now:
+                note += self._greedy_result(tr)
             if self.stage == 1 and len(self.recent_finishes) == STAGE1_WINDOW \
                     and sum(self.recent_finishes) >= STAGE1_FINISHES:
                 self._next_stage(2, "ЭТАП 2: теперь учимся ехать быстро")
@@ -503,7 +531,49 @@ class Trainer:
                 f"прогресс {tr.best_progress:6.0f} м | cp {tr.cp} | {tr.reason:13s} | решений {tr.steps:5d} | "
                 f"потери {loss} | рекорд {self._fmt(self.best_time_ms)}{note}")
 
+    def _greedy_result(self, tr):
+        """Итог жадного заезда: если это лучший жадный результат - сохраняет модель отдельно (dqn_state_best.*)."""
+        better = False
+        if tr.finished:
+            better = self.bg_ms < 0 or tr.finish_ms < self.bg_ms
+            if better:
+                self.bg_ms, self.bg_prog = tr.finish_ms, tr.best_progress
+        elif self.bg_ms < 0 and tr.best_progress > self.bg_prog:
+            better = True
+            self.bg_prog = tr.best_progress
+        what = "финиш " + self._fmt(tr.finish_ms) if tr.finished else f"прогресс {tr.best_progress:.0f} м"
+        msg = f"  [жадный заезд: {what}]"
+        if better and self.state_base:
+            try:
+                self._save(self.state_base + BEST_SUFFIX, with_buffer=False)
+                msg += f"  * лучшая жадная модель сохранена ({self.state_base + BEST_SUFFIX}.pt)"
+            except Exception as e:
+                msg += f"  (не удалось сохранить лучшую модель: {e})"
+        return msg
+
     # ---------- лог заездов и автоматический git push ----------
+    def _migrate_log(self):
+        """Старый лог без колонки greedy (и т.п.) дополняется до текущего формата, чтобы строки не съехали."""
+        try:
+            if not self.log_path or not os.path.exists(self.log_path) or os.path.getsize(self.log_path) == 0:
+                return
+            with open(self.log_path, newline="", encoding="utf-8") as f:
+                rd = csv.DictReader(f)
+                if rd.fieldnames == LOG_HEADER:
+                    return
+                rows = list(rd)
+            with open(self.log_path, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=LOG_HEADER, restval="", extrasaction="ignore")
+                w.writeheader()
+                for r in rows:
+                    r.setdefault("greedy", 0)
+                    if r.get("greedy") in (None, ""):
+                        r["greedy"] = 0
+                    w.writerow(r)
+            print(f"Лог {self.log_path} дополнен до нового формата ({len(rows)} заездов сохранено).")
+        except OSError as e:
+            print(f"лог: не удалось обновить формат ({e})")
+
     def _log_episode(self, tr):
         """Одна строка на заезд в CSV (для графиков обучения в курсовой)."""
         if not self.log_path:
@@ -518,7 +588,7 @@ class Trainer:
                             round(tr.best_progress, 1), tr.cp, tr.reason, tr.steps,
                             tr.finish_ms if tr.finished else "",
                             "" if self.last_loss is None else round(self.last_loss, 4),
-                            "" if self.best_time_ms is None else self.best_time_ms, int(time.time()), tr.hits])
+                            "" if self.best_time_ms is None else self.best_time_ms, int(time.time()), tr.hits, int(self.greedy_now)])
         except OSError as e:
             print(f"лог: не удалось записать ({e})")
 
@@ -613,7 +683,8 @@ class Trainer:
         self.eps_offset = int(self.step_count - k_target)
 
     # ---------- сохранение ----------
-    def _save(self):
+    def _save(self, base=None, with_buffer=True):
+        base = base or self.state_base
         g = self.ghost
         data = dict(
             save_version=SAVE_VERSION, n_actions=N_ACTIONS,
@@ -624,13 +695,14 @@ class Trainer:
             ghost_x=g.raw_x if g else np.zeros(0), ghost_z=g.raw_z if g else np.zeros(0),
             ghost_fin=int(g.finished) if g else 0,
             ghost_ms=(g.finish_ms if g and g.finish_ms is not None else -1),
+            bg_ms=self.bg_ms, bg_prog=self.bg_prog,
         )
-        if SAVE_BUFFER:
+        if SAVE_BUFFER and with_buffer:
             data.update(self.buffer.dump())
-        tmp = self.state_base + ".tmp.npz"
+        tmp = base + ".tmp.npz"
         np.savez(tmp, **data)
-        os.replace(tmp, self.state_base + ".npz")
-        self.backend.save(self.state_base + ".pt")
+        os.replace(tmp, base + ".npz")
+        self.backend.save(base + ".pt")
 
     def _load(self):
         try:
@@ -644,6 +716,8 @@ class Trainer:
             bt = int(d["best_time_ms"])
             self.best_time_ms = None if bt < 0 else bt
             self.eps_since_best, self.eps_offset = int(d["eps_since_best"]), int(d["eps_offset"])
+            if "bg_ms" in d.files:
+                self.bg_ms, self.bg_prog = int(d["bg_ms"]), float(d["bg_prog"])
             self.recent_finishes.extend(bool(v) for v in d["recent"])
             if d["ghost_x"].size >= 3:
                 gm = int(d["ghost_ms"])
@@ -814,7 +888,7 @@ def mode_live(args):
     # в режиме --play сохранение только читается: Trainer при play=True ничего не пишет на диск
     trainer = Trainer(backend, state_base=args.state, fresh=args.fresh, play=args.play, reference=load_reference(args),
                       log_path=(args.eval_log or None) if args.play else (args.log or None), git_push=args.git_push and not args.play,
-                      force_reference=args.force_reference)
+                      force_reference=args.force_reference, greedy_every=args.greedy_every)
     from menu_skip import parse_keys
     client = make_client(trainer, parse_keys(args.menu_keys), args.game_window, args.play_episodes if args.play else 0,
                          args.trace or None, args.speed)
@@ -940,6 +1014,8 @@ def main():
     p.add_argument("--trace", default="", metavar="CSV",
                    help="--play: записать каждое решение (позиция, скорость, действие, Q) - для разбора заезда: plot_trace.py")
     p.add_argument("--eval-log", default="eval_log.csv", help="--play: CSV с заездами оценки ('' - не писать)")
+    p.add_argument("--greedy-every", type=int, default=GREEDY_EVERY,
+                   help="--live: каждый N-й заезд едет жадно (ε=0, без обучения); 0 - выключить. Лучшая жадная модель: dqn_state_best.*")
     p.add_argument("--play", action="store_true", help="--live: только ехать (ε=0), без обучения и сохранения")
     args = p.parse_args()
     mode_selftest(args) if args.selftest else mode_live(args)
