@@ -121,7 +121,7 @@ SAVE_VERSION = 3                              # менять при смене �
 CP_REWARD = 20.0                               # за каждый чекпоинт (финиш тоже считается)
 FINISH_REWARD = 30.0
 TIME_REWARD_PER_SEC = {1: 0.0, 2: 0.3, 3: 0.3}  # за секунду, сэкономленную до MAX_EPISODE_MS
-CRASH_PENALTY = -5.0                          # если застряла / нет прогресса
+CRASH_PENALTY = -50.0                          # если застряла / нет прогресса
 
 # --- Этапы ---
 STAGE1_FINISHES, STAGE1_WINDOW = 3, 5         # этап 2, когда финишировали 3 из последних 5
@@ -131,7 +131,8 @@ STAGE2_STALL_EPISODES = 30                    # этап 3, когда стол�
 STATE_BASE = "dqn_state"       # будут файлы dqn_state.pt (веса) и dqn_state.npz (всё остальное)
 SAVE_EVERY_EPISODES = 5
 GREEDY_EVERY = 50              # каждый N-й заезд едет жадно (ε = 0, без обучения в этом заезде): честная проверка агента
-BEST_SUFFIX = "_best"          # лучшая жадная модель: dqn_state_best.pt и dqn_state_best.npz
+BEST_SUFFIX = "_best"          # лучшая (самая быстрая) жадная модель: dqn_state_best.pt и dqn_state_best.npz
+LASTFIN_SUFFIX = "_lastfin"    # ПОСЛЕДНЯЯ модель, жадно доехавшая до финиша: dqn_state_lastfin.* (страховка от "забывания")
 SAVE_BUFFER = True             # буфер на диске занимает порядка 15 МБ
 
 # --- Автоматический git push (включается флагом --git-push) ---
@@ -534,6 +535,7 @@ class Trainer:
     def _greedy_result(self, tr):
         """Итог жадного заезда: если это лучший жадный результат - сохраняет модель отдельно (dqn_state_best.*)."""
         better = False
+        old_bg = (self.bg_ms, self.bg_prog)       # на случай, если сохранить не получится: вернём, чтобы следующий финиш попробовал снова
         if tr.finished:
             better = self.bg_ms < 0 or tr.finish_ms < self.bg_ms
             if better:
@@ -548,7 +550,14 @@ class Trainer:
                 self._save(self.state_base + BEST_SUFFIX, with_buffer=False)
                 msg += f"  * лучшая жадная модель сохранена ({self.state_base + BEST_SUFFIX}.pt)"
             except Exception as e:
-                msg += f"  (не удалось сохранить лучшую модель: {e})"
+                self.bg_ms, self.bg_prog = old_bg
+                msg += f"  !!! НЕ УДАЛОСЬ сохранить лучшую модель: {e}"
+        if tr.finished and self.state_base:
+            try:
+                self._save(self.state_base + LASTFIN_SUFFIX, with_buffer=False)
+                msg += f"  (модель-финишёр: {self.state_base + LASTFIN_SUFFIX}.pt)"
+            except Exception as e:
+                msg += f"  (не удалось сохранить {LASTFIN_SUFFIX}: {e})"
         return msg
 
     # ---------- лог заездов и автоматический git push ----------
